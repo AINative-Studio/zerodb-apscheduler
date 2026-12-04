@@ -179,8 +179,34 @@ class ZeroDBJobStore(BaseJobStore):
             "X-Project-ID": self._project_id,
         }
 
+    # core#11353: the real API is project-scoped
+    # (/api/v1/projects/{project_id}/database/tables/{table_name}/...) --
+    # the flat /api/v1/public/tables/{project_id}/{table_name}{path} shape
+    # used before this fix does not exist and 404s against the live API.
     def _url(self, path):
-        return f"{self._base_url}/api/v1/public/tables/{self._project_id}/{self._table_name}{path}"
+        return (
+            f"{self._base_url}/api/v1/projects/{self._project_id}"
+            f"/database/tables/{self._table_name}{path}"
+        )
+
+    @staticmethod
+    def _to_mongo_filter(filters):
+        """Translate this store's `field` / `field__op` filter dict into the
+        MongoDB-style `filter` the real query route expects. Supported
+        suffixes: `__lte`, `__ne` (the only ones this store emits); a bare
+        field name is an equality match.
+        """
+        if not filters:
+            return {}
+        mongo = {}
+        for key, value in filters.items():
+            if key.endswith("__lte"):
+                mongo[key[: -len("__lte")]] = {"$lte": value}
+            elif key.endswith("__ne"):
+                mongo[key[: -len("__ne")]] = {"$ne": value}
+            else:
+                mongo[key] = {"$eq": value}
+        return mongo
 
     def _ensure_table(self):
         """Create the jobs table if it doesn't exist."""
@@ -188,7 +214,7 @@ class ZeroDBJobStore(BaseJobStore):
             return
         try:
             requests.post(
-                f"{self._base_url}/api/v1/public/tables/{self._project_id}",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables",
                 json={"name": self._table_name},
                 headers=self._headers(),
                 timeout=15,
@@ -202,13 +228,11 @@ class ZeroDBJobStore(BaseJobStore):
         requests.post(
             self._url("/rows"),
             json={
-                "rows": [
-                    {
-                        "job_id": job.id,
-                        "next_run_time": timestamp,
-                        "job_state": self._serialize_job(job),
-                    }
-                ]
+                "row_data": {
+                    "job_id": job.id,
+                    "next_run_time": timestamp,
+                    "job_state": self._serialize_job(job),
+                }
             },
             headers=self._headers(),
             timeout=15,
@@ -223,22 +247,24 @@ class ZeroDBJobStore(BaseJobStore):
     def _get_row(self, job_id):
         resp = requests.post(
             self._url("/query"),
-            json={"filters": {"job_id": job_id}, "limit": 1},
+            json={"filter": {"job_id": {"$eq": job_id}}, "limit": 1},
             headers=self._headers(),
             timeout=15,
         )
         if resp.status_code != 200:
             return None
         data = resp.json()
-        rows = data.get("rows") or data.get("data") or []
-        return rows[0] if rows else None
+        rows = data.get("data") or data.get("rows") or []
+        if not rows:
+            return None
+        return rows[0].get("row_data", rows[0])
 
     def _query_rows(self, filters=None, order_by=None, limit=None):
         body = {}
         if filters:
-            body["filters"] = filters
+            body["filter"] = self._to_mongo_filter(filters)
         if order_by:
-            body["order_by"] = order_by
+            body["sort"] = {order_by: 1}
         if limit:
             body["limit"] = limit
 
@@ -251,13 +277,14 @@ class ZeroDBJobStore(BaseJobStore):
         if resp.status_code != 200:
             return []
         data = resp.json()
-        return data.get("rows") or data.get("data") or []
+        rows = data.get("data") or data.get("rows") or []
+        return [r.get("row_data", r) for r in rows]
 
     def _delete_row(self, job_id):
         requests.request(
             "DELETE",
-            self._url("/rows"),
-            json={"filters": {"job_id": job_id}},
+            self._url("/rows/bulk"),
+            json={"filter": {"job_id": {"$eq": job_id}}},
             headers=self._headers(),
             timeout=15,
         )

@@ -103,6 +103,109 @@ class TestCredentialResolution:
         assert store._project_id == "auto-proj"
 
 
+class TestUrlScoping:
+    """core#11353: the real API is project-scoped
+    (/api/v1/projects/{project_id}/database/tables/{table}/...). The flat
+    /api/v1/public/tables/{project_id}/{table}/... shape used before this
+    fix does not exist and 404s against the live API."""
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_url_helper_is_project_scoped(self, mock_resolve, mock_requests):
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        url = store._url("/rows")
+        assert url == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/apscheduler_jobs/rows"
+        )
+        assert "/api/v1/public/tables" not in url
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_ensure_table_uses_project_scoped_url(self, mock_resolve, mock_requests):
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        called_url = mock_requests.post.call_args[0][0]
+        assert called_url == "https://api.ainative.studio/api/v1/projects/p/database/tables"
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_insert_sends_row_data_wrapped_body(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _make_mock_response([])
+
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        state_b64 = _make_serialized_state("row-data-job")
+        job = store._reconstitute_job(state_b64)
+        store._insert_row(job)
+
+        last_call = mock_requests.post.call_args
+        assert last_call[0][0] == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/apscheduler_jobs/rows"
+        )
+        body = last_call[1]["json"]
+        assert "row_data" in body
+        assert body["row_data"]["job_id"] == "row-data-job"
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_get_row_sends_mongo_style_filter(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _make_mock_response([])
+
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        store._get_row("some-job")
+        last_call = mock_requests.post.call_args
+        assert last_call[0][0] == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/apscheduler_jobs/query"
+        )
+        assert last_call[1]["json"]["filter"] == {"job_id": {"$eq": "some-job"}}
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_delete_row_uses_bulk_route(self, mock_resolve, mock_requests):
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        store._delete_row("del-job")
+        call_args = mock_requests.request.call_args
+        assert call_args[0][0] == "DELETE"
+        assert call_args[0][1] == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/apscheduler_jobs/rows/bulk"
+        )
+        assert call_args[1]["json"]["filter"] == {"job_id": {"$eq": "del-job"}}
+
+    def test_to_mongo_filter_translates_lte(self):
+        mongo = ZeroDBJobStore._to_mongo_filter({"next_run_time__lte": 123})
+        assert mongo == {"next_run_time": {"$lte": 123}}
+
+    def test_to_mongo_filter_translates_ne(self):
+        mongo = ZeroDBJobStore._to_mongo_filter({"next_run_time__ne": None})
+        assert mongo == {"next_run_time": {"$ne": None}}
+
+    def test_to_mongo_filter_translates_equality(self):
+        mongo = ZeroDBJobStore._to_mongo_filter({"job_id": "x"})
+        assert mongo == {"job_id": {"$eq": "x"}}
+
+
 class TestAddJob:
 
     @patch("zerodb_apscheduler.jobstore.requests")
