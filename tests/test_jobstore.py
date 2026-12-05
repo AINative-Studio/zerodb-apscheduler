@@ -386,6 +386,115 @@ class TestRemoveAllJobs:
         assert mock_requests.request.call_count >= 2
 
 
+class TestProjectScopedUrls:
+    """Refs #11353: the real tables API is project-scoped -- the flat
+    /api/v1/public/tables/{project_id}/... route does not exist (404s)."""
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_ensure_table_uses_project_scoped_url(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _make_mock_response([])
+
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        first_call_url = mock_requests.post.call_args_list[0].args[0]
+        assert first_call_url == (
+            "https://api.ainative.studio/api/v1/projects/p/database/tables"
+        )
+        assert "/api/v1/public/" not in first_call_url
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_insert_row_uses_project_scoped_url(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _make_mock_response([])
+
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        state_b64 = _make_serialized_state("scoped-job")
+        job = store._reconstitute_job(state_b64)
+        store.add_job(job)
+
+        urls = [c.args[0] for c in mock_requests.post.call_args_list]
+        assert any(
+            u == "https://api.ainative.studio/api/v1/projects/p/database/tables/apscheduler_jobs/rows"
+            for u in urls
+        )
+        assert all("/api/v1/public/" not in u for u in urls)
+
+        insert_call = next(
+            c for c in mock_requests.post.call_args_list
+            if c.args[0].endswith("/rows")
+        )
+        # Refs #11353: the real row schema nests fields under `row_data`.
+        assert insert_call.kwargs["json"]["row_data"]["job_id"] == "scoped-job"
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_lookup_job_unwraps_real_row_data_shape(self, mock_resolve, mock_requests):
+        """Refs #11353: the real API nests fields under `row_data`."""
+        state_b64 = _make_serialized_state("nested-job")
+        mock_requests.post.return_value = _make_mock_response([
+            {"row_id": "r1", "row_data": {"job_id": "nested-job", "job_state": state_b64}}
+        ])
+
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        result = store.lookup_job("nested-job")
+        assert result is not None
+        assert result.id == "nested-job"
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_query_uses_mongo_style_filter(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _make_mock_response([])
+
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        store.lookup_job("some-job")
+
+        query_calls = [
+            c for c in mock_requests.post.call_args_list
+            if c.args[0].endswith("/query")
+        ]
+        assert query_calls
+        body = query_calls[-1].kwargs["json"]
+        assert body["filter"] == {"job_id": {"$eq": "some-job"}}
+
+    @patch("zerodb_apscheduler.jobstore.requests")
+    @patch("zerodb_apscheduler.jobstore.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_delete_uses_rows_bulk_url(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _make_mock_response(
+            [{"job_id": "del-job", "job_state": "x"}]
+        )
+
+        store = ZeroDBJobStore(api_key="k", project_id="p")
+        scheduler = BackgroundScheduler()
+        store.start(scheduler, "zerodb")
+
+        store.remove_job("del-job")
+
+        args, kwargs = mock_requests.request.call_args
+        assert args[0] == "DELETE"
+        assert args[1] == (
+            "https://api.ainative.studio/api/v1/projects/p/database/"
+            "tables/apscheduler_jobs/rows/bulk"
+        )
+        assert kwargs["json"]["filter"] == {"job_id": {"$eq": "del-job"}}
+
+
 class TestShutdown:
 
     @patch("zerodb_apscheduler.jobstore.requests")

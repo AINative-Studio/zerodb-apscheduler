@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zerodb-apscheduler"
-version = "0.1.0"
+version = "0.1.1"
 description = "APScheduler job store backed by ZeroDB. Persistent scheduling with auto-provisioning — no Redis, no database setup."
 readme = "README.md"
 license = "MIT"

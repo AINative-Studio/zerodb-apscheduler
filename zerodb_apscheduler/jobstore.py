@@ -85,14 +85,14 @@ class ZeroDBJobStore(BaseJobStore):
     def get_due_jobs(self, now):
         timestamp = datetime_to_utc_timestamp(now)
         rows = self._query_rows(
-            filters={"next_run_time__lte": timestamp},
+            filters={"next_run_time": {"$lte": timestamp}},
             order_by="next_run_time",
         )
         return [self._reconstitute_job(r["job_state"]) for r in rows if r.get("next_run_time") is not None]
 
     def get_next_run_time(self):
         rows = self._query_rows(
-            filters={"next_run_time__ne": None},
+            filters={"next_run_time": {"$ne": None}},
             order_by="next_run_time",
             limit=1,
         )
@@ -180,7 +180,13 @@ class ZeroDBJobStore(BaseJobStore):
         }
 
     def _url(self, path):
-        return f"{self._base_url}/api/v1/public/tables/{self._project_id}/{self._table_name}{path}"
+        # Project-scoped — Refs #11353. The flat
+        # /api/v1/public/tables/{project_id}/... route does not exist; the
+        # real route is /api/v1/projects/{project_id}/database/tables/....
+        return (
+            f"{self._base_url}/api/v1/projects/{self._project_id}/database/"
+            f"tables/{self._table_name}{path}"
+        )
 
     def _ensure_table(self):
         """Create the jobs table if it doesn't exist."""
@@ -188,7 +194,7 @@ class ZeroDBJobStore(BaseJobStore):
             return
         try:
             requests.post(
-                f"{self._base_url}/api/v1/public/tables/{self._project_id}",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables",
                 json={"name": self._table_name},
                 headers=self._headers(),
                 timeout=15,
@@ -201,14 +207,14 @@ class ZeroDBJobStore(BaseJobStore):
         timestamp = datetime_to_utc_timestamp(job.next_run_time)
         requests.post(
             self._url("/rows"),
+            # The real row schema nests stored fields under `row_data` --
+            # Refs #11353.
             json={
-                "rows": [
-                    {
-                        "job_id": job.id,
-                        "next_run_time": timestamp,
-                        "job_state": self._serialize_job(job),
-                    }
-                ]
+                "row_data": {
+                    "job_id": job.id,
+                    "next_run_time": timestamp,
+                    "job_state": self._serialize_job(job),
+                }
             },
             headers=self._headers(),
             timeout=15,
@@ -220,10 +226,18 @@ class ZeroDBJobStore(BaseJobStore):
         self._delete_row(job.id)
         self._insert_row(job)
 
+    @staticmethod
+    def _unwrap_row(row):
+        """The real row schema nests stored fields under `row_data` --
+        {"row_id": ..., "row_data": {...the fields callers want...}}. Fall
+        back to a flat shape for backward/mocked-response compatibility
+        (Refs #11353)."""
+        return row.get("row_data", row)
+
     def _get_row(self, job_id):
         resp = requests.post(
             self._url("/query"),
-            json={"filters": {"job_id": job_id}, "limit": 1},
+            json={"filter": {"job_id": {"$eq": job_id}}, "limit": 1},
             headers=self._headers(),
             timeout=15,
         )
@@ -231,14 +245,14 @@ class ZeroDBJobStore(BaseJobStore):
             return None
         data = resp.json()
         rows = data.get("rows") or data.get("data") or []
-        return rows[0] if rows else None
+        return self._unwrap_row(rows[0]) if rows else None
 
     def _query_rows(self, filters=None, order_by=None, limit=None):
         body = {}
         if filters:
-            body["filters"] = filters
+            body["filter"] = filters
         if order_by:
-            body["order_by"] = order_by
+            body["sort"] = {order_by: 1}
         if limit:
             body["limit"] = limit
 
@@ -251,13 +265,14 @@ class ZeroDBJobStore(BaseJobStore):
         if resp.status_code != 200:
             return []
         data = resp.json()
-        return data.get("rows") or data.get("data") or []
+        rows = data.get("rows") or data.get("data") or []
+        return [self._unwrap_row(r) for r in rows]
 
     def _delete_row(self, job_id):
         requests.request(
             "DELETE",
-            self._url("/rows"),
-            json={"filters": {"job_id": job_id}},
+            self._url("/rows/bulk"),
+            json={"filter": {"job_id": {"$eq": job_id}}},
             headers=self._headers(),
             timeout=15,
         )
